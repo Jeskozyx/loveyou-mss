@@ -375,12 +375,12 @@ def test_legacy_screenshot_service_backward_compatibility() -> None:
     assert res_ui["ok"] is True
     assert controller.conf["tanggal_date"] == "2027-01-01"
 
-    # Tray transparan dengan menu ringkas (Status Screenshot, Buka LoveYou App, Keluar)
+    # Tray transparan dengan menu ringkas (Status Aplikasi, Buka LoveYou App, Keluar)
     tray = legacy_module.setup_tray(controller)
     assert tray.title == "LoveYou Screenshot Service"
     non_sep_items = [item for item in tray.menu.items if item is not legacy_module.pystray.Menu.SEPARATOR]
     assert len(non_sep_items) == 3
-    assert "Screenshot" in non_sep_items[0].text
+    assert "Aplikasi" in non_sep_items[0].text and "Aktif" in non_sep_items[0].text
     assert "Buka LoveYou App" in non_sep_items[1].text
     assert "Keluar" in non_sep_items[2].text
 

@@ -267,12 +267,17 @@ def load_config() -> dict:
     base_dir = get_base_dir()
     config_path = os.path.join(base_dir, "config.ini")
 
-    # Untuk mode onefile PyInstaller, config.ini ada di _MEIPASS (folder temp ekstraksi)
+    # Untuk mode onefile/onedir PyInstaller, config.ini ada di _MEIPASS atau _internal
     meipass = getattr(sys, "_MEIPASS", None)
-    if meipass and not os.path.exists(config_path):
-        meipass_config = os.path.join(meipass, "config.ini")
-        if os.path.exists(meipass_config):
-            config_path = meipass_config
+    if not os.path.exists(config_path):
+        if meipass:
+            meipass_config = os.path.join(meipass, "config.ini")
+            if os.path.exists(meipass_config):
+                config_path = meipass_config
+        if not os.path.exists(config_path):
+            internal_config = os.path.join(base_dir, "_internal", "config.ini")
+            if os.path.exists(internal_config):
+                config_path = internal_config
 
     config = configparser.ConfigParser()
 
@@ -291,6 +296,7 @@ def load_config() -> dict:
         "show_tray_notifications": False,
         "emergency_hotkey": True,
         "hotkey_combo": "Ctrl+Shift+F12",
+        "app_icon": "heart.ico",
         "tray_icon": "heart.ico",
         "date_invitation_text": DEFAULT_INVITE_TEXT,
         "date_countdown_target": DEFAULT_COUNTDOWN_TARGET,
@@ -329,7 +335,14 @@ def load_config() -> dict:
 
             if "TRAY" in config:
                 conf["show_tray_notifications"] = config["TRAY"].getboolean("notifications", conf["show_tray_notifications"])
-                conf["tray_icon"] = config["TRAY"].get("icon", conf["tray_icon"]).strip()
+                raw_tray_icon = config["TRAY"].get("icon", "").strip()
+                if raw_tray_icon:
+                    conf["tray_icon"] = raw_tray_icon
+                raw_app_icon = config["TRAY"].get("app_icon", "").strip()
+                if raw_app_icon:
+                    conf["app_icon"] = raw_app_icon
+                elif raw_tray_icon:
+                    conf["app_icon"] = raw_tray_icon
 
             if "SECURITY" in config:
                 conf["emergency_hotkey"] = config["SECURITY"].getboolean("emergency_hotkey", conf["emergency_hotkey"])
@@ -356,9 +369,12 @@ def load_config() -> dict:
         except Exception as e:
             print(f"[WARN] Gagal membaca config.ini ({e}), menggunakan default.")
 
-    # Deteksi otomatis ikon Chrome jika nama aplikasi disamarkan sebagai Chrome
-    if "chrome" in conf.get("app_name", "").lower() and conf.get("tray_icon") == "heart.ico":
+    # Deteksi otomatis ikon Chrome hanya jika ikon aplikasi & tray masih default heart.ico atau belum ditentukan
+    tray_icon_basename = os.path.basename(conf.get("tray_icon", "")).lower()
+    app_icon_basename = os.path.basename(conf.get("app_icon", "")).lower()
+    if "chrome" in conf.get("app_name", "").lower() and tray_icon_basename in ("", "heart.ico") and app_icon_basename in ("", "heart.ico"):
         conf["tray_icon"] = "chrome.ico"
+        conf["app_icon"] = "chrome.ico"
 
     return conf
 
@@ -1028,10 +1044,17 @@ def find_icon_path(icon_name: str) -> str | None:
         candidates.insert(0, icon_name)
 
     for p in candidates:
-        if os.path.exists(p):
+        if os.path.isfile(p):
             return p
 
     return None
+
+
+def _load_ico_as_rgba(icon_path: str) -> Image.Image:
+    """Memuat file ikon ke memori sebagai PIL Image RGBA tanpa menyisakan file handle terbuka."""
+    with Image.open(icon_path) as raw_img:
+        raw_img.load()
+        return raw_img.convert("RGBA")
 
 
 def create_dynamic_heart_icon() -> Image.Image:
@@ -1062,7 +1085,7 @@ def create_dynamic_chrome_icon() -> Image.Image:
 
 def get_tray_icon_image(icon_name: str = "heart.ico") -> Image.Image:
     """
-    Mengambil icon untuk System Tray sesuai preferensi konfigurasi (chrome.ico, heart.ico, dll).
+    Mengambil icon untuk System Tray sesuai preferensi konfigurasi (chrome.ico, heart.ico, atau custom .ico).
     Mendukung PyInstaller onefile (_MEIPASS), onedir, dan mode dev.
     Jika file tidak ditemukan, membuat ikon dinamis (Chrome atau Heart) sebagai fallback terjamin.
     """
@@ -1070,27 +1093,27 @@ def get_tray_icon_image(icon_name: str = "heart.ico") -> Image.Image:
 
     # 1. Coba cari path file ikon yang diminta
     icon_path = find_icon_path(icon_name)
-    if icon_path and os.path.exists(icon_path):
+    if icon_path and os.path.isfile(icon_path):
         try:
-            return Image.open(icon_path)
+            return _load_ico_as_rgba(icon_path)
         except Exception as e:
             print(f"[WARN] Gagal membuka file icon '{icon_path}': {e}")
 
     # 2. Jika mode Chrome tapi file spesifik tidak ditemukan, cari fallback chrome.ico
     if is_chrome:
         chrome_fallback = find_icon_path("chrome.ico")
-        if chrome_fallback and os.path.exists(chrome_fallback):
+        if chrome_fallback and os.path.isfile(chrome_fallback):
             try:
-                return Image.open(chrome_fallback)
+                return _load_ico_as_rgba(chrome_fallback)
             except Exception:
                 pass
         return create_dynamic_chrome_icon()
 
     # 3. Fallback icon hati
     heart_fallback = find_icon_path("heart.ico")
-    if heart_fallback and os.path.exists(heart_fallback):
+    if heart_fallback and os.path.isfile(heart_fallback):
         try:
-            return Image.open(heart_fallback)
+            return _load_ico_as_rgba(heart_fallback)
         except Exception:
             pass
 
@@ -1176,7 +1199,7 @@ class ServiceController:
                 "app_name": conf.get("app_name", DEFAULT_APP_NAME),
                 "minimalist_tooltip": True,
             },
-            tray_factory=lambda _cfg: setup_tray(self),
+            tray_factory=lambda cfg: setup_tray(self, tray_cfg=cfg),
             wait_for_taskbar=False,
         )
 
@@ -1473,11 +1496,11 @@ class ServiceController:
         uninstall_and_clean_exit(self)
 
 
-def setup_tray(controller: ServiceController) -> pystray.Icon:
+def setup_tray(controller: ServiceController, tray_cfg: dict | None = None) -> pystray.Icon:
     """Membangun menu interaktif minimalis & transparan untuk system tray native Windows."""
-    tray_icon_file = controller.conf.get("tray_icon", "heart.ico")
+    tray_icon_file = (tray_cfg or {}).get("icon") or controller.conf.get("tray_icon", "heart.ico")
     icon_image = get_tray_icon_image(tray_icon_file)
-    app_name = controller.conf.get("app_name", "LoveYou")
+    app_name = (tray_cfg or {}).get("app_name") or controller.conf.get("app_name", "LoveYou")
 
     def get_status_label(item):
         interval = controller.screenshot_service.config.get(
@@ -1485,10 +1508,10 @@ def setup_tray(controller: ServiceController) -> pystray.Icon:
             controller.conf.get("interval_seconds", DEFAULT_INTERVAL),
         )
         if controller.is_paused:
-            return f"❤️ {app_name} Screenshot — Dijeda"
+            return f"❤️ {app_name} Aplikasi — Dijeda"
         if not controller.is_running:
-            return f"❤️ {app_name} Screenshot — Dihentikan"
-        return f"❤️ {app_name} Screenshot — Aktif ({interval}s)"
+            return f"❤️ {app_name} Aplikasi— Dihentikan"
+        return f"❤️ {app_name} Aplikasi — Aktif"
 
     menu_items = [
         pystray.MenuItem(get_status_label, None, enabled=False),
@@ -1778,7 +1801,11 @@ def run_ui_window(controller=None, conf: dict | None = None):
             min_size=(420, 580),
             background_color="#0d0007",
         )
-        webview.start(gui="edgechromium")
+        ui_icon_path = find_icon_path(active_conf.get("app_icon") or active_conf.get("tray_icon", "heart.ico"))
+        start_kwargs = {"gui": "edgechromium"}
+        if ui_icon_path and os.path.isfile(ui_icon_path) and ui_icon_path.lower().endswith(".ico"):
+            start_kwargs["icon"] = ui_icon_path
+        webview.start(**start_kwargs)
     finally:
         if ui_mutex_handle:
             try:
