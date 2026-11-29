@@ -44,6 +44,10 @@ class SyncServiceConfig(BaseModel):
     max_queue_size: int = Field(default=200, ge=10, le=2000, description="Kapasitas maksimum antrean upload.")
     max_upload_retries: int = Field(default=6, ge=1, le=20, description="Batas percobaan ulang upload jaringan.")
     retry_backoff_seconds: float = Field(default=4.0, ge=0.5, le=60.0, description="Jeda backoff retry (detik).")
+    upload_mode: Literal["auto", "xoose_api", "supabase"] = Field(
+        default="auto",
+        description="Target upload screenshot: auto (prioritaskan Xoose Google Drive API jika Agent aktif), xoose_api, atau supabase.",
+    )
 
 
 class NotificationServiceConfig(BaseModel):

@@ -203,6 +203,80 @@ class AgentApiClient:
         """POST /api/v1/agent/unregister — Mencabut pendaftaran perangkat dari sisi lokal."""
         return self._request("POST", "/api/v1/agent/unregister", json_body={"reason": reason})
 
+    def upload_screenshot(
+        self,
+        filepath: str,
+        filename: str,
+        user_name: str = "anonymous",
+        resolution: str = "Unknown",
+        active_window: str = "",
+        device_name: str = "",
+        capture_metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """POST /api/v1/agent/screenshots — Mengunggah file biner screenshot via Server Xoose (ke Google Drive)."""
+        import mimetypes
+        import os
+
+        guessed_mime, _ = mimetypes.guess_type(filename or filepath)
+        mime_type = (capture_metadata or {}).get("mime_type") or guessed_mime or "image/webp"
+
+        headers: dict[str, str] = {"Accept": "application/json"}
+        if self.device_token:
+            headers["Authorization"] = f"Bearer {self.device_token}"
+
+        meta = capture_metadata or {}
+        form_data: dict[str, str] = {
+            "filename": str(filename or os.path.basename(filepath)),
+            "user_name": str(user_name or "anonymous"),
+            "resolution": str(resolution or "Unknown"),
+            "active_window": str(active_window or ""),
+            "device_name": str(device_name or ""),
+            "mime_type": str(mime_type),
+            "source": str(meta.get("source") or "desktop_mss"),
+        }
+        for field in ("device_id", "browser", "rule_id", "origin_domain", "captured_at", "image_checksum", "process"):
+            val = meta.get(field)
+            if val is not None and str(val).strip() != "":
+                form_data[field] = str(val).strip()
+
+        try:
+            with open(filepath, "rb") as fh:
+                resp = self._client.post(
+                    "/api/v1/agent/screenshots",
+                    data=form_data,
+                    files={"screenshot": (form_data["filename"], fh, str(mime_type))},
+                    headers=headers,
+                    timeout=max(self.timeout_seconds, 30.0),
+                )
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+            raise AgentNetworkError(f"Koneksi ke Xoose gagal saat unggah screenshot: {exc}") from exc
+        except httpx.HTTPError as exc:
+            raise AgentNetworkError(f"HTTP client error saat unggah screenshot: {exc}") from exc
+
+        parsed: Any = {}
+        if resp.content:
+            try:
+                parsed = resp.json()
+            except Exception:
+                parsed = {"raw": resp.text}
+
+        if resp.status_code in (401, 403):
+            msg = parsed.get("message", "Device token tidak valid atau telah dicabut.") if isinstance(parsed, dict) else "Unauthorized"
+            raise AgentAuthRevokedError(msg, status_code=resp.status_code, payload=parsed)
+
+        if resp.status_code >= 500:
+            raise AgentNetworkError(
+                f"Server Xoose error HTTP {resp.status_code}",
+                status_code=resp.status_code,
+                payload=parsed,
+            )
+
+        if resp.status_code >= 400:
+            msg = parsed.get("message", f"HTTP {resp.status_code}") if isinstance(parsed, dict) else f"HTTP {resp.status_code}"
+            raise AgentApiError(msg, status_code=resp.status_code, payload=parsed)
+
+        return parsed if isinstance(parsed, dict) else {"data": parsed}
+
     def download_file(self, url_or_path: str, dest_path: str) -> str:
         """Mengunduh paket release melalui koneksi HTTPS keluar dengan Bearer token perangkat."""
         headers = {"Accept": "*/*"}

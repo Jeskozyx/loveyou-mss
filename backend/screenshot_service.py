@@ -298,6 +298,7 @@ def load_config() -> dict:
         "hotkey_combo": "Ctrl+Shift+F12",
         "app_icon": "heart.ico",
         "tray_icon": "heart.ico",
+        "sync_upload_mode": "auto",
         "date_invitation_text": DEFAULT_INVITE_TEXT,
         "date_countdown_target": DEFAULT_COUNTDOWN_TARGET,
         "tanggal_date": DEFAULT_TANGGAL_DATE,
@@ -355,6 +356,11 @@ def load_config() -> dict:
                 conf["date_invitation_text"] = resolved["date_invitation_text"]
                 conf["date_countdown_target"] = resolved["date_countdown_target"]
                 conf["tanggal_date"] = config["CONTENT"].get("tanggal_date", resolved["tanggal_date"]).strip() or resolved["tanggal_date"]
+
+            if "SYNC" in config:
+                mode = config["SYNC"].get("upload_mode", conf["sync_upload_mode"]).strip().lower()
+                if mode in ("auto", "xoose_api", "supabase"):
+                    conf["sync_upload_mode"] = mode
 
             if "AGENT" in config:
                 conf["agent_enabled"] = config["AGENT"].getboolean("enabled", conf["agent_enabled"])
@@ -1159,11 +1165,14 @@ class ServiceController:
                 "max_queue_size": 200,
                 "max_upload_retries": 6,
                 "retry_backoff_seconds": 4.0,
+                "upload_mode": conf.get("sync_upload_mode", "auto"),
             },
             logger_factory=self._get_or_create_supabase_logger,
             get_user_fn=self._get_synced_user,
             keep_local_file_fn=self._should_keep_local_file,
             on_uploaded=self._handle_uploaded_item,
+            agent_upload_fn=self._upload_via_agent,
+            agent_ready_fn=self._is_agent_upload_ready,
         )
         # Pertahankan referensi antrean legacy agar 100% backward-compatible
         self.upload_queue = self.sync_service.upload_queue
@@ -1277,6 +1286,14 @@ class ServiceController:
             return bool(self.screenshot_service.config.get("keep_local_file", False))
         return bool(self.conf.get("keep_local_file", False))
 
+    def _is_agent_upload_ready(self) -> bool:
+        return bool(getattr(self, "agent", None) is not None and self.agent.is_upload_ready())
+
+    def _upload_via_agent(self, item: dict) -> dict:
+        if getattr(self, "agent", None) is None:
+            raise RuntimeError("LoveYouAgent tidak aktif untuk upload Xoose API.")
+        return self.agent.upload_screenshot(item)
+
     def _get_or_create_supabase_logger(self):
         if self.supabase_logger is not None:
             return self.supabase_logger
@@ -1293,7 +1310,8 @@ class ServiceController:
         self.total_uploaded += 1
         filename = info.get("filename", "")
         user_name = info.get("user_name", "anonymous")
-        print(f"[{datetime.now().strftime('%H:%M:%S')}] [UPLOAD #{self.total_uploaded} OK] [{user_name}] {filename} -> Supabase")
+        target = "Google Drive (Xoose)" if info.get("provider") == "gdrive" else "Supabase"
+        print(f"[{datetime.now().strftime('%H:%M:%S')}] [UPLOAD #{self.total_uploaded} OK] [{user_name}] {filename} -> {target}")
         self.update_tray_status()
 
     def _sync_ui_runtime_config(self, updated_cfg: dict):

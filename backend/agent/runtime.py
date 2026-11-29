@@ -132,10 +132,11 @@ class LoveYouAgent:
     def _on_service_status_changed(self, service_key: str, status_payload: dict[str, Any]) -> None:
         if not self.identity.is_enrolled():
             return
+        token_used = self.api_client.device_token
         try:
             self.api_client.report_service_status(service_key, status_payload)
         except AgentAuthRevokedError:
-            self.enrollment.handle_revocation()
+            self.enrollment.handle_revocation(failed_token=token_used)
         except Exception:
             pass
 
@@ -147,11 +148,12 @@ class LoveYouAgent:
                 return 0
             batch = list(self._log_buffer)
             self._log_buffer.clear()
+        token_used = self.api_client.device_token
         try:
             self.api_client.send_logs(batch)
             return len(batch)
         except AgentAuthRevokedError:
-            self.enrollment.handle_revocation()
+            self.enrollment.handle_revocation(failed_token=token_used)
             return 0
         except Exception:
             # Kembalikan batch ke buffer agar terkirim ulang saat koneksi kembali online
@@ -162,6 +164,58 @@ class LoveYouAgent:
     def trigger_poll(self) -> None:
         """Memicu polling command seketika (misal saat menerima sinyal Realtime)."""
         self._poll_trigger.set()
+
+    def is_upload_ready(self) -> bool:
+        """True jika perangkat belum dicabut dan sudah terdaftar (atau siap auto-enroll)."""
+        if self.identity.is_revoked:
+            return False
+        return self.identity.is_enrolled() or bool(self.enrollment.enrollment_code)
+
+    def upload_screenshot(self, item: dict[str, Any]) -> dict[str, Any]:
+        """
+        Mengunggah file screenshot lokal ke endpoint Xoose /api/v1/agent/screenshots
+        sehingga server Xoose meneruskannya ke Google Drive API secara aman.
+        """
+        if self.identity.is_revoked:
+            raise AgentAuthRevokedError("Akses perangkat telah dicabut (revoked).")
+
+        if not self.identity.is_enrolled():
+            ok, msg = self.enrollment.ensure_enrolled(
+                service_definitions=self.service_manager.get_service_definitions()
+            )
+            if not ok:
+                raise AgentNetworkError(f"Agent belum terdaftar ke Xoose: {msg}")
+
+        meta = {
+            "source": str(item.get("source", "desktop_mss")).strip() or "desktop_mss",
+            "browser": item.get("browser", ""),
+            "rule_id": item.get("rule_id", ""),
+            "device_id": self.identity.device_id or item.get("device_id", ""),
+            "origin_domain": item.get("origin_domain", ""),
+            "captured_at": item.get("captured_at", ""),
+            "mime_type": item.get("mime_type", ""),
+            "image_checksum": item.get("image_checksum", ""),
+            "process": item.get("process", ""),
+        }
+
+        token_used = self.api_client.device_token
+        try:
+            res = self.api_client.upload_screenshot(
+                filepath=str(item.get("filepath", "")),
+                filename=str(item.get("filename", "")),
+                user_name=str(item.get("user_name", "anonymous") or "anonymous"),
+                resolution=str(item.get("resolution", "Unknown") or "Unknown"),
+                active_window=str(item.get("active_window", "") or ""),
+                device_name=str(item.get("device_name") or self.identity.hostname or ""),
+                capture_metadata=meta,
+            )
+            self.is_online = True
+            self._consecutive_failures = 0
+            return res
+        except AgentAuthRevokedError:
+            self.enrollment.handle_revocation(failed_token=token_used)
+            self.is_online = False
+            raise
 
     def get_uptime_seconds(self) -> float:
         if self._started_at is None:
@@ -201,6 +255,7 @@ class LoveYouAgent:
 
         summary["enrolled"] = True
         now = time.time()
+        token_used = self.api_client.device_token
 
         try:
             # 1. Heartbeat periodik
@@ -242,7 +297,7 @@ class LoveYouAgent:
             self.is_online = True
             summary["online"] = True
         except AgentAuthRevokedError as exc:
-            self.enrollment.handle_revocation()
+            self.enrollment.handle_revocation(failed_token=token_used)
             self.is_online = False
             summary["revoked"] = True
             summary["error"] = str(exc)

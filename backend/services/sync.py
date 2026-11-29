@@ -46,6 +46,8 @@ class SyncService(BaseService):
         get_user_fn: Callable[[], str] | None = None,
         keep_local_file_fn: Callable[[], bool] | None = None,
         on_uploaded: Callable[[dict[str, Any]], None] | None = None,
+        agent_upload_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        agent_ready_fn: Callable[[], bool] | None = None,
     ):
         defaults = {
             "supabase_url": "",
@@ -54,6 +56,7 @@ class SyncService(BaseService):
             "max_queue_size": 200,
             "max_upload_retries": 6,
             "retry_backoff_seconds": 4.0,
+            "upload_mode": "auto",
         }
         if initial_config:
             defaults.update({k: v for k, v in initial_config.items() if k in defaults})
@@ -64,6 +67,8 @@ class SyncService(BaseService):
         self._get_user_fn = get_user_fn or (lambda: "anonymous")
         self._keep_local_file_fn = keep_local_file_fn or (lambda: False)
         self._on_uploaded = on_uploaded
+        self._agent_upload_fn = agent_upload_fn
+        self._agent_ready_fn = agent_ready_fn or (lambda: agent_upload_fn is not None)
 
         self.upload_queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=int(defaults["max_queue_size"]))
         self._stop_event = threading.Event()
@@ -91,6 +96,12 @@ class SyncService(BaseService):
             "temporarily unavailable",
             "eof",
             "reset",
+            "http 5",
+            "502",
+            "503",
+            "504",
+            "429",
+            "too many requests",
         )
         return any(m in msg for m in markers)
 
@@ -145,6 +156,54 @@ class SyncService(BaseService):
 
         max_retries = max(1, int(self.config.get("max_upload_retries", 6)))
         backoff = max(0.2, float(self.config.get("retry_backoff_seconds", 4.0)))
+        upload_mode = str(self.config.get("upload_mode", "auto")).strip().lower() or "auto"
+        source = str(item.get("source", "desktop_mss")).strip() or "desktop_mss"
+
+        use_xoose_api = (
+            self._agent_upload_fn is not None
+            and (upload_mode == "xoose_api" or (upload_mode == "auto" and self._agent_ready_fn()))
+        )
+
+        ok = False
+        if use_xoose_api and filepath and os.path.exists(filepath):
+            agent_payload = dict(item)
+            agent_payload["user_name"] = user_name
+            for attempt in range(1, max_retries + 1):
+                if self._stop_event.is_set():
+                    break
+                try:
+                    result = self._agent_upload_fn(agent_payload)
+                    with self._lock:
+                        self.total_uploaded += 1
+                        self.last_upload_at = self._utc_now_iso()
+                    ok = True
+                    if self._on_uploaded:
+                        self._on_uploaded(
+                            {
+                                "filename": filename,
+                                "user_name": user_name,
+                                "status": "success",
+                                "source": source,
+                                "provider": (result or {}).get("storage_provider", "gdrive"),
+                                "gdrive_file_id": (result or {}).get("gdrive_file_id", ""),
+                            }
+                        )
+                    break
+                except Exception as exc:
+                    self.last_error = str(exc)
+                    if attempt < max_retries and (self.is_transient_network_error(exc) or "belum terdaftar" in str(exc).lower()):
+                        self._stop_event.wait(timeout=min(backoff * attempt, 10.0))
+                    else:
+                        with self._lock:
+                            self.total_failed += 1
+                        break
+
+            if not self._keep_local_file_fn() and filepath and os.path.exists(filepath):
+                try:
+                    os.remove(filepath)
+                except Exception:
+                    pass
+            return ok
 
         for _ in range(max_retries):
             if self._stop_event.is_set():
